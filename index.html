@@ -248,8 +248,28 @@ function fmtDateTimeWithYear(ts) { const d = new Date(ts); return d.toLocaleDate
 // ============ Google Apps Script storage layer ============
 async function gasList(sheet) {
   const res = await fetch(`${GAS_URL}?sheet=${sheet}&action=list`);
+  if (!res.ok) throw new Error(`${sheet} load failed (HTTP ${res.status})`);
   const data = await res.json();
   return data.rows || [];
+}
+// Loads one sheet at a time (not all 8 at once) and retries a couple of
+// times with a short delay before giving up, since Google Apps Script can
+// return transient 500s under load/concurrency rather than a real failure.
+async function gasListWithRetry(sheet, retries = 2, delayMs = 700) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await gasList(sheet);
+    } catch (e) {
+      lastErr = e;
+      if (attempt < retries) await new Promise(r => setTimeout(r, delayMs * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
+function setLoadingStatus(text) {
+  const el = document.querySelector('#app .loading-wrap');
+  if (el) el.innerHTML = '<div class="spinner"></div>' + esc(text);
 }
 async function gasUpsert(sheet, row) {
   const res = await fetch(GAS_URL, { method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'}, body: JSON.stringify({ action:'upsert', sheet, row }) });
@@ -387,9 +407,21 @@ async function logAuditEvent(staff, action, details) {
 
 async function loadAll() {
   try {
-    const [configRows, staffRows, productRows, memberRows, saleRows, shiftRows, drawerRows, auditRows] = await Promise.all([
-      gasList('Config'), gasList('Staff'), gasList('Products'), gasList('Members'), gasList('Sales'), gasList('Shifts'), gasList('DrawerEvents'), gasList('AuditLog'),
-    ]);
+    // Load sheets one at a time instead of firing all 8 requests at once.
+    // With the Members sheet now at 30k+ rows, 8 simultaneous requests can
+    // overwhelm Apps Script's concurrency limits and come back as 500s /
+    // "Failed to fetch" even though the backend is healthy for a single
+    // request. Sequencing them (with retry on each) trades a bit of total
+    // load time for reliability.
+    const sheetsToLoad = ['Config', 'Staff', 'Products', 'Members', 'Sales', 'Shifts', 'DrawerEvents', 'AuditLog'];
+    const loaded = {};
+    for (let i = 0; i < sheetsToLoad.length; i++) {
+      const sheet = sheetsToLoad[i];
+      setLoadingStatus(`Loading ${sheet}… (${i + 1}/${sheetsToLoad.length})`);
+      loaded[sheet] = await gasListWithRetry(sheet);
+    }
+    const [configRows, staffRows, productRows, memberRows, saleRows, shiftRows, drawerRows, auditRows] =
+      sheetsToLoad.map(s => loaded[s]);
     const cfg = { ...state.config };
     for (const r of configRows) {
       const v = r.value;
